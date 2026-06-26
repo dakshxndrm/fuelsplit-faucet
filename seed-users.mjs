@@ -3,7 +3,7 @@ import { ethers } from "ethers";
 // ── Config ────────────────────────────────────────────────────────────────────
 const LOCAL_RPC      = "http://127.0.0.1:8545";
 const PROFILE_URL    = "https://fuelsplit-faucet.vercel.app/api/profile";
-const USER_REGISTRY  = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
+const USER_REGISTRY  = "0xc3e53F4d16Ae77Db1c982e75a937B9f60FE63690";
 const FUND_AMOUNT    = "1.0"; // 1 fake POL each — more than enough locally
 
 // Hardhat account #0 — publicly known key, local only
