@@ -4,10 +4,10 @@ import { ethers } from "ethers";
 // ── Local-only faucet. Funds new app wallets from a rich Hardhat account. ─────
 const RPC         = "http://127.0.0.1:8545";
 const PORT        = 3000;
-const FUND_AMOUNT = "10"; // 10 POL per wallet — gas is free locally, so be generous
+const FUND_AMOUNT = "10"; // 10 ETH per wallet — gas is free locally, so be generous
 
 // Hardhat's default account #0. This private key is PUBLICLY KNOWN and is safe to
-// use ONLY on a local test chain. Never use it on Amoy or any real network.
+// use ONLY on a local test chain. Never use it on Sepolia or any real network.
 const FUNDER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
 const provider = new ethers.JsonRpcProvider(RPC);

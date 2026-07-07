@@ -1,9 +1,9 @@
 import { ethers } from "ethers";
 
 // ── Settings ────────────────────────────────────────────────────────────────
-const RPC_URL       = "https://rpc-amoy.polygon.technology/";
+const RPC_URL       = "https://ethereum-sepolia-rpc.publicnode.com";
 const FAUCET_URL    = "https://fuelsplit-faucet.vercel.app/api/fund";
-const USER_REGISTRY = "0xD81528FFA49c8BA0d725B4bFd3F27C3b63f983Ea";
+const USER_REGISTRY = "0xD81528FFA49c8BA0d725B4bFd3F27C3b63f983Ea"; // TODO: update to the new Sepolia UserRegistry address after deploy
 
 // The test users to create. Edit this list. Use NEW names each time you re-run,
 // because a username can only be registered once.

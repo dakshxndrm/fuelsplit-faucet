@@ -1,7 +1,7 @@
 {
   "name": "fuelsplit-faucet",
   "version": "1.0.0",
-  "description": "Serverless faucet + friend-code registry for FuelSplit on Polygon Amoy.",
+  "description": "Serverless faucet + friend-code registry for FuelSplit on Ethereum Sepolia.",
   "type": "module",
   "dependencies": {
     "@upstash/redis": "^1.34.3",
