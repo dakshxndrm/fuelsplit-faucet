@@ -38,6 +38,21 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: "Provide a valid 'address'." });
   }
 
+  // Tracks a live budget reservation so failed sends give it back.
+  let redis = null;
+  let capKey = null;
+  let reserved = false;
+
+  const rollbackReservation = async () => {
+    if (!reserved) return;
+    reserved = false;
+    try {
+      await redis.incrbyfloat(capKey, -parseFloat(FUND_AMOUNT));
+    } catch (e) {
+      console.error("Faucet: failed to roll back daily-cap reservation:", e);
+    }
+  };
+
   try {
     const provider = new ethers.JsonRpcProvider(RPC_URL);
     const treasury = new ethers.Wallet(TREASURY_PRIVATE_KEY, provider);
@@ -50,21 +65,24 @@ export default async function handler(req, res) {
 
     // 2) Daily spend cap — protects against many-fresh-wallets drain attacks.
     if (url && token) {
-      const redis = new Redis({ url, token });
+      redis = new Redis({ url, token });
       const day = new Date().toISOString().slice(0, 10);     // YYYY-MM-DD (UTC)
-      const key = "faucet:spent:" + day;
-      const spent = parseFloat((await redis.get(key)) || "0");
-      if (spent + parseFloat(FUND_AMOUNT) > DAILY_CAP) {
+      capKey = "faucet:spent:" + day;
+      // Reserve atomically first, then check the cap — avoids two concurrent
+      // requests both passing a read-then-write check.
+      const spentAfter = parseFloat(await redis.incrbyfloat(capKey, parseFloat(FUND_AMOUNT)));
+      reserved = true;
+      await redis.expire(capKey, 60 * 60 * 48); // expires after ~2 days
+      if (spentAfter > DAILY_CAP) {
+        await rollbackReservation();
         return res.status(429).json({ error: "Faucet daily limit reached. Try again tomorrow." });
       }
-      // reserve this fund against today's budget (expires after ~2 days)
-      await redis.incrbyfloat(key, parseFloat(FUND_AMOUNT));
-      await redis.expire(key, 60 * 60 * 48);
     }
 
     // 3) Make sure the treasury can cover it.
     const treasuryBalance = await provider.getBalance(treasury.address);
     if (treasuryBalance < ethers.parseEther(FUND_AMOUNT)) {
+      await rollbackReservation();
       return res.status(503).json({ error: "Faucet treasury is empty right now." });
     }
 
@@ -77,6 +95,7 @@ export default async function handler(req, res) {
     return res.status(200).json({ funded: true, txHash: tx.hash, amount: FUND_AMOUNT });
   } catch (err) {
     console.error("Faucet error:", err); // full detail stays server-side only
+    await rollbackReservation(); // failed sends must not eat the daily budget
     return res.status(500).json({ error: "Could not fund wallet. Try again shortly." });
   }
 }
