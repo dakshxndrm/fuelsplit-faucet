@@ -1,164 +1,171 @@
-# FuelSplitContracts 📜
+# fuelsplit-faucet ⛽🔌
 
-**Solidity smart contracts powering [FuelSplit](https://github.com/dakshxndrm/Fuel_split)** — an Android expense-splitting app with an invisible blockchain backend.
+**Serverless gas faucet + identity backend for [FuelSplit](https://github.com/dakshxndrm/Fuel_split).**
 
-Contracts are written in **Solidity 0.8.24** and deployed with **Hardhat v3** to **Ethereum Sepolia**.
+This is the piece that makes the blockchain *invisible*: it sponsors gas for every user from a treasury wallet and maps human-friendly friend codes to wallet addresses — so app users never buy ETH, never see an address, and never know a chain is involved.
+
+Built on **Vercel serverless functions** with **Upstash Redis** for persistence.
 
 ---
 
 ## Table of Contents
 
-- [Contracts overview](#contracts-overview)
-- [Deployed addresses (Sepolia)](#deployed-addresses-sepolia)
-- [Contract responsibilities](#contract-responsibilities)
-- [Design decisions](#design-decisions)
+- [What this service does](#what-this-service-does)
+- [API endpoints](#api-endpoints)
+- [Architecture](#architecture)
+- [Spend-cap design (the important part)](#spend-cap-design-the-important-part)
+- [Data model (Redis)](#data-model-redis)
 - [Getting started](#getting-started)
-- [Hardhat v3 notes (important!)](#hardhat-v3-notes-important)
-- [Deployment](#deployment)
+- [Environment variables](#environment-variables)
 - [Local development](#local-development)
-- [Known bugs (deferred)](#known-bugs-deferred)
-- [Security notes](#security-notes)
+- [Deployment](#deployment)
+- [Security](#security)
+- [Failure modes & handling](#failure-modes--handling)
 - [License](#license)
 
 ---
 
-## Contracts overview
+## What this service does
+
+| Job | How |
+|---|---|
+| **Sponsor gas** | `/api/fund` sends Sepolia ETH from a treasury wallet to freshly created app wallets so they can transact |
+| **Identity** | `/api/profile` and `/api/lookup` store and resolve friend-code ↔ address mappings in Redis |
+| **Abuse control** | Redis-backed **daily spend caps** with an atomic reservation/rollback pattern |
+
+The Android app calls `/api/fund` right after generating a wallet, then polls the wallet balance (`waitForGas()`, up to 15 × 2s) before sending its first transaction.
+
+## API endpoints
+
+### `POST /api/fund`
+Funds a wallet with a fixed amount of Sepolia ETH from the treasury.
+
+- **Input:** target wallet address
+- **Checks:** daily spend cap (Redis), address validity
+- **Output:** tx hash on success; structured error otherwise
+
+### `POST /api/profile`
+Creates/updates a user profile: friend code, display name, wallet address.
+
+### `GET /api/lookup`
+Resolves a friend code to its wallet address (used when adding members to groups).
+
+## Architecture
 
 ```
-UserRegistry        — identity: wallet ↔ friend-code registration
-ReferralRegistry    — referral tracking between registered users
-GroupFactory        — deploys a fresh ExpenseLedger per group
-ExpenseLedger       — per-group pairwise net-balance ledger + settlements
-                      (never deployed standalone; factory-only)
+Android app
+    │  HTTPS
+    ▼
+┌─────────────────────────────────────┐
+│ Vercel serverless functions         │
+│  /api/fund     /api/profile         │
+│  /api/lookup                        │
+└──────┬───────────────────┬──────────┘
+       │                   │
+       ▼                   ▼
+ Upstash Redis       Ethereum Sepolia
+ • friend codes      • treasury wallet
+ • daily caps          sends gas ETH
 ```
 
-## Deployed addresses (Sepolia)
+**Key property:** friend-code data in Redis **persists even when the local dev chain resets** — which is why `seed-users.mjs` only re-seeds on-chain registrations, not identities.
 
-| Contract | Address | Explorer |
+## Spend-cap design (the important part)
+
+A naive implementation reserves quota *before* sending — and a failed send then permanently burns daily quota. This service uses an **atomic reservation/rollback pattern**:
+
+```
+1. Atomically reserve amount against today's cap (Redis)
+2. Attempt the on-chain send
+3a. Send confirmed  → reservation stands
+3b. ANY failure     → roll back the reservation
+```
+
+The invariant: **quota is only consumed by ETH that actually left the treasury.** Every failure path — RPC error, timeout, nonce clash, invalid address — releases the reservation, so failed requests never eat the day's budget.
+
+## Data model (Redis)
+
+| Key pattern | Value | Purpose |
 |---|---|---|
-| `UserRegistry` | `0x445cdcFB111AbFfA5b239098B04178D6b5e94240` | [Etherscan](https://sepolia.etherscan.io/address/0x445cdcFB111AbFfA5b239098B04178D6b5e94240) |
-| `ReferralRegistry` | `0xAEe80837cF44C013cBBc22dDb585d0E7AD84509B` | [Etherscan](https://sepolia.etherscan.io/address/0xAEe80837cF44C013cBBc22dDb585d0E7AD84509B) |
-| `GroupFactory` | `0xC8304EBe6B179BA9C2B1A9aEBC311c82008431d2` | [Etherscan](https://sepolia.etherscan.io/address/0xC8304EBe6B179BA9C2B1A9aEBC311c82008431d2) |
+| `profile:<friendCode>` | JSON (name, address, …) | Identity lookup |
+| `spend:<YYYY-MM-DD>` | integer (wei spent) | Daily cap accounting |
 
-Treasury/deployer wallet: `0xA4cF58d66554684450A55f0dD702f1CeDfA47C57`
-
-> `ExpenseLedger` instances are deployed dynamically by `GroupFactory` — one per group. Find them via the factory's group-creation events.
-
-## Contract responsibilities
-
-### `UserRegistry`
-- Registers a wallet address and assigns an auto-generated **8-character friend code**
-- Charset excludes ambiguous characters (`0/O/1/I/L`) for human readability
-- Membership/identity checks for other contracts
-
-### `ReferralRegistry`
-- Records who referred whom, keyed by registered users
-
-### `GroupFactory`
-- `createGroup(...)` deploys a new `ExpenseLedger` and registers members
-- Emits creation events the app uses to discover groups
-
-### `ExpenseLedger` (per group)
-- **Expense recording** — payer, amount, split members stored on-chain
-- **Pairwise net balances** — new debt cancels reverse debt first (A owes B ₹200, B incurs ₹500 to A → stored as B owes A ₹300)
-- **Settlements** — recorded permanently; actual money moves off-chain (UPI/cash)
-- **Events** for every action — the app rebuilds state from events, no polling
-
-## Design decisions
-
-| Decision | Choice | Why |
-|---|---|---|
-| Chain | Ethereum Sepolia | Superior faucet ecosystem vs. Base Sepolia — esp. the [PoW faucet](https://sepolia-faucet.pk910.de) (no mainnet balance required) |
-| Group model | Contract-per-group via factory | Isolated state + event streams per group |
-| Debt simplification | Off-chain (in the Android app) | Graph algorithms on-chain are prohibitively gas-expensive |
-| Settlement | Record-only (no token transfer) | Users pay via UPI/cash; crypto stays invisible |
-| Redeployments | Batched | All contract fixes ship in a single gas-paying deployment run |
+*(Adjust names to match your actual keys if they differ.)*
 
 ## Getting started
 
 ### Prerequisites
 
 - Node.js 18+
-- npm
+- Vercel CLI (`npm i -g vercel`)
+- An Upstash Redis database
+- A funded Sepolia treasury wallet (top up via the [PoW faucet](https://sepolia-faucet.pk910.de))
 
 ### Install
 
 ```powershell
-cd C:\Users\Daksh\FuelSplitContracts
+cd C:\Users\Daksh\fuelsplit-faucet
 npm install
 ```
 
-### Environment
+## Environment variables
 
-Create a `.env` (gitignored — **never** hardcode keys in `hardhat.config.ts`):
+Set in Vercel dashboard (Production) and `.env.local` (dev):
 
 ```
-SEPOLIA_RPC_URL=<your RPC endpoint>
-DEPLOYER_PRIVATE_KEY=<treasury wallet key>
-DEPLOY_NETWORK=sepolia
+UPSTASH_REDIS_REST_URL=...
+UPSTASH_REDIS_REST_TOKEN=...
+SEPOLIA_RPC_URL=...
+TREASURY_PRIVATE_KEY=...        # treasury: 0xA4cF58d66554684450A55f0dD702f1CeDfA47C57
+FUND_AMOUNT_WEI=...             # per-request grant
+DAILY_CAP_WEI=...               # total treasury spend per day
 ```
 
-## Hardhat v3 notes (important!)
-
-This project uses **Hardhat v3**, which has **breaking changes from v2**:
-
-- ❌ No `--network` CLI flag for scripts
-- ✅ Target network is selected **in code** via `network.connect(targetNetwork)`, driven by the `DEPLOY_NETWORK` environment variable
-- ✅ Project uses **ESM** module format (`.mjs` / `"type": "module"`)
-
-Example pattern used by the deploy scripts:
-
-```js
-const targetNetwork = process.env.DEPLOY_NETWORK ?? "hardhatMainnet";
-const { ethers } = await network.connect(targetNetwork);
-```
-
-## Deployment
-
-```powershell
-# Sepolia
-$env:DEPLOY_NETWORK="sepolia"
-node scripts/deploy.mjs   # or: npx hardhat run scripts/deploy.mjs
-```
-
-After deploying:
-
-1. Copy the printed addresses into the Android app's `Config.java`
-2. Update the faucet backend if the treasury/contracts changed
-3. Verify on Etherscan
-
-> **Batching rule:** redeployments cost gas. All pending contract changes (see [Known bugs](#known-bugs-deferred)) ship together in one run.
+**Never commit `TREASURY_PRIVATE_KEY`.** (See [Security](#security) — this project has scar tissue here.)
 
 ## Local development
 
 ```powershell
-# Terminal 1 — local chain
-npx hardhat node
-
-# Terminal 2 — deploy to it
-$env:DEPLOY_NETWORK="localhost"
-node scripts/deploy.mjs
-
-# Re-seed test users (friend codes persist in Redis, chain state doesn't)
-node seed-users.mjs
+vercel dev --listen 3000
 ```
 
-The Android device reaches the local node through `adb reverse tcp:8545 tcp:8545`.
+Expose it to the physical Android device:
 
-## Known bugs (deferred)
+```powershell
+adb reverse tcp:3000 tcp:3000
+```
 
-Documented and intentionally deferred to a **single bundled redeployment** (to avoid paying deployment gas twice):
+The app (with `USE_LOCAL = true` in `Config.java`) then hits `http://localhost:3000` from the device.
 
-1. **`ExpenseLedger.addExpense`** — does not verify the payer is present in `_splitMembers`. If the payer is omitted from the split list, the payer's own share silently drops to zero, skewing balances.
-2. **`UserRegistry._generateCode`** — no collision guard on the 8-hex-char code. A collision is improbable but would overwrite/conflict identity mappings.
+## Deployment
 
-**Planned fix:** both patches land in one deployment run; app config updated in the same commit.
+```powershell
+vercel --prod
+```
 
-## Security notes
+Post-deploy checklist:
 
-- 🔐 Private keys live only in `.env` (gitignored). A previously exposed key led to full retirement of that wallet — the current treasury wallet (`0xA4cF...7C57`) was created fresh and has never touched the repo.
-- Contracts are unaudited testnet code — do not deploy to mainnet as-is.
-- All balances are publicly readable on-chain (acceptable for a testnet demo).
+- [ ] Env vars set in Vercel for Production
+- [ ] Treasury wallet has enough Sepolia ETH
+- [ ] `DAILY_CAP_WEI` sane for expected demo traffic
+- [ ] Test `/api/fund` with a throwaway address; confirm tx on Etherscan
+- [ ] Confirm rollback: point at a bad RPC URL, verify quota isn't consumed
+
+## Security
+
+- 🔑 **Key hygiene:** a private key was once hardcoded in a config file and potentially exposed. That wallet is fully retired; the current treasury wallet was created fresh in MetaMask and exists only in env vars.
+- 🧢 **Daily caps** bound worst-case treasury drain even under abuse.
+- 🧾 Treasury holds *testnet* ETH only — blast radius is bounded by design.
+- Consider adding per-address cooldowns and simple request signing if this ever fronts real value.
+
+## Failure modes & handling
+
+| Failure | Behavior |
+|---|---|
+| RPC timeout / node lag | Send fails → cap reservation rolled back → app retries |
+| Daily cap reached | `/api/fund` returns structured error; app surfaces a friendly message |
+| Duplicate fund request | Wallet already funded → app's `waitForGas()` finds balance, proceeds |
+| Redis unavailable | Fund requests refused (fail-closed) — treasury never spends unaccounted |
 
 ## License
 
